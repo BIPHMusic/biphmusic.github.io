@@ -39,13 +39,23 @@
 .quarter-score-summary,
 .cache-status-card,
 .major-form-card,
-.score-form-card,
-.score-entry-panel {
+.score-form-card {
     -webkit-backdrop-filter: blur(8px);
     backdrop-filter: blur(8px);
 }
 .table-wrapper {
     position: relative;
+}
+.pending-cache-score {
+    opacity: 0.42 !important;
+}
+.major-score-summary-row th,
+.major-score-summary-row td {
+    font-weight: 700;
+}
+.major-score-summary-row:first-of-type th,
+.major-score-summary-row:first-of-type td {
+    border-top: 1px solid rgba(255, 255, 255, 0.22);
 }
 
         #teacher-curve-tab .container{
@@ -381,6 +391,19 @@
 
 .major-prediction-item:active {
     background: rgba(150, 195, 235, 0.34);
+}
+
+
+/* +minor: the outer layout wrapper must stay clear.
+   Frosting belongs only to the rounded score card itself. */
+#teacher-manual-tab .score-entry-panel {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+    background: transparent !important;
+}
+#teacher-manual-tab .score-form-card {
+    -webkit-backdrop-filter: blur(8px);
+    backdrop-filter: blur(8px);
 }
 
 </style>
@@ -925,6 +948,37 @@
             ].join("|");
         }
 
+        // Cache synchronization compares the fields that define the visible
+        // grade entry. Do not include optional metadata such as termsToReview,
+        // major criteria, or curve bookkeeping: those can differ between the
+        // browser copy and records.js without representing two different grades.
+        function getRecordSyncIdentity(record) {
+            if (!record) return "";
+
+            const normalizeText = value =>
+                String(value ?? "")
+                    .normalize("NFKC")
+                    .trim()
+                    .replace(/\s+/g, " ")
+                    .toLowerCase();
+
+            const normalizeScore = value => {
+                const number = Number(value);
+                return Number.isFinite(number)
+                    ? String(number)
+                    : normalizeText(value);
+            };
+
+            return [
+                normalizeText(record.student),
+                normalizeText(record.date),
+                normalizeText(record.time),
+                normalizeScore(record.percentage),
+                normalizeText(normalizeExercise(record.exercise)),
+                normalizeText(record.assessment)
+            ].join("|");
+        }
+
         function getLooseRecordIdentity(record) {
             if (!record) return "";
             return [
@@ -1073,13 +1127,19 @@
             }
         }
         function getRecordsMissingFromCache() {
+            const cachedIdentities = new Set(
+                cachedRecords.map(getRecordSyncIdentity)
+            );
             return actualRecords.filter(record =>
-                !recordExists(cachedRecords, record)
+                !cachedIdentities.has(getRecordSyncIdentity(record))
             );
         }
         function getRecordsMissingFromActual() {
+            const actualIdentities = new Set(
+                actualRecords.map(getRecordSyncIdentity)
+            );
             return cachedRecords.filter(record =>
-                !recordExists(actualRecords, record)
+                !actualIdentities.has(getRecordSyncIdentity(record))
             );
         }
         function cacheIsUpToDate() {
@@ -3940,14 +4000,10 @@ document.addEventListener("keydown", event => {
 
 function getAssignmentDates() {
     const dates = new Set();
-    actualRecords.forEach(record => {
-        if (record.date) {
-            dates.add(record.date);
-        }
+    [...actualRecords, ...cachedRecords].forEach(record => {
+        if (record?.date) dates.add(record.date);
     });
-    return Array.from(dates)
-        .sort()
-        .reverse();
+    return Array.from(dates).sort().reverse();
 }
 function getStudentsForTeacher() {
     const source =
@@ -3962,35 +4018,40 @@ function getStudentsForTeacher() {
      */
     return source.slice();
 }
-function getAssignmentTypesForDate(
-    date
-) {
+function getAssignmentTypesForDate(date) {
     const types = new Set();
-    actualRecords
+    [...actualRecords, ...cachedRecords]
         .filter(record => record.date === date)
         .forEach(record => {
-            if (
-                normalizeExercise(record.exercise) ===
-                "Major Assessment"
-            ) {
-                types.add(
-                    getMajorAssessmentName(record)
-                );
+            if (normalizeExercise(record.exercise) === "Major Assessment") {
+                types.add(getMajorAssessmentName(record));
             } else {
-                types.add(
-                    normalizeExercise(record.exercise)
-                );
+                types.add(normalizeExercise(record.exercise));
             }
         });
-    return Array.from(types);
+    const priority = exercise => {
+        if (exercise === "Major Assessment" || [...actualRecords, ...cachedRecords].some(record =>
+            record.date === date && normalizeExercise(record.exercise) === "Major Assessment" && getMajorAssessmentName(record) === exercise
+        )) return 0;
+        switch (normalizeExercise(exercise)) {
+            case "Vocab": return 1;
+            case "Ear Training": return 2;
+            case "Sight Singing": return 3;
+            case "MCQs": return 4;
+            default: return 5;
+        }
+    };
+    return Array.from(types).sort((a, b) => priority(a) - priority(b) || a.localeCompare(b));
 }
 function findRecordForAssignment(
     student,
     date,
     exercise
 ) {
+    // The cache is the live working copy. It may contain newer scores or
+    // grades that have not yet been exported to the official records.js.
     const matches =
-        actualRecords.filter(record => {
+        cachedRecords.filter(record => {
             if (
                 !record.student ||
                 record.student.trim().toLowerCase() !==
@@ -4024,7 +4085,8 @@ function findRecordForAssignment(
     return matches[matches.length - 1];
 }
         function getMajorAssessmentCohortRecords(assessmentName, date = null) {
-            return actualRecords.filter(record => {
+            // Show the current cached version, including grades awaiting records.js export.
+            return cachedRecords.filter(record => {
                 if (normalizeExercise(record.exercise) !== "Major Assessment") return false;
                 if (getMajorAssessmentName(record) !== assessmentName) return false;
                 if (date && record.date !== date) return false;
@@ -4093,12 +4155,22 @@ function findRecordForAssignment(
                 });
                 lines.push(row.map(tsvField).join("\t"));
             });
-            const compositeRow = ["Composite Score"];
-            students.forEach(student => {
-                const record = byStudent.get(student.trim().toLowerCase());
-                compositeRow.push(record && !Number.isNaN(Number(record.percentage)) ? `${Number(record.percentage)}%` : "");
+            const summaryRows = [
+                ["Initial Score", record => record ? `${Number(record.originalPercentage ?? record.percentage).toFixed(1)}%` : ""],
+                ["Curve", record => {
+                    if (!record) return "";
+                    let amount = null;
+                    if (record.curveApplied && Number.isFinite(Number(record.curveAmount))) amount = Number(record.curveAmount);
+                    else if (record.curvedPercentage != null && record.originalPercentage != null) amount = Number(record.curvedPercentage) - Number(record.originalPercentage);
+                    return amount === null ? "" : `${amount >= 0 ? "+" : ""}${amount.toFixed(1)}%`;
+                }],
+                ["Post-curve", record => record ? `${Number(record.curvedPercentage ?? record.percentage).toFixed(1)}%` : ""]
+            ];
+            summaryRows.forEach(([label, getValue]) => {
+                const row = [label];
+                students.forEach(student => row.push(getValue(byStudent.get(student.trim().toLowerCase()))));
+                lines.push(row.map(tsvField).join("\t"));
             });
-            lines.push(compositeRow.map(tsvField).join("\t"));
             return lines.join("\n");
         }
         function buildMajorAssessmentCohortHTML(assessmentName, date, students) {
@@ -4109,6 +4181,18 @@ function findRecordForAssignment(
             if (!criteriaNames.length && !records.length) {
                 return `<div class="detail-empty">No student scores have been recorded for this assessment.</div>`;
             }
+            const isOfficialRecord = record => actualRecords.some(official =>
+                getRecordBaseIdentity(official) === getRecordBaseIdentity(record)
+            );
+            const scoreText = value => Number.isFinite(Number(value)) ? `${Number(value).toFixed(1)}%` : "—";
+            const curveFor = record => {
+                if (!record) return null;
+                if (record.curveApplied && Number.isFinite(Number(record.curveAmount))) return Number(record.curveAmount);
+                if (record.curvedPercentage != null && record.originalPercentage != null) {
+                    return Number(record.curvedPercentage) - Number(record.originalPercentage);
+                }
+                return null;
+            };
             let html = `<div class="major-cohort-detail">`;
             html += `<div class="major-cohort-copy-row"><button type="button" class="copy-btn major-cohort-copy" data-assessment="${escapeHTML(encodeURIComponent(assessmentName))}" data-date="${escapeHTML(date || "")}">Copy</button></div>`;
             html += `<table><thead><tr><th>Criteria</th>`;
@@ -4119,16 +4203,29 @@ function findRecordForAssignment(
                 students.forEach(student => {
                     const record = byStudent.get(student.trim().toLowerCase());
                     const pct = record ? getMajorCriterionPercentage(record, name) : null;
-                    html += `<td>${pct === null ? "—" : `${pct}%`}</td>`;
+                    const pendingClass = record && !isOfficialRecord(record) ? ` class="pending-cache-score" title="Saved in cache; not yet in records.js"` : "";
+                    html += `<td${pendingClass}>${pct === null ? "—" : `${pct}%`}</td>`;
                 });
                 html += `</tr>`;
             });
-            html += `<tr><th>Composite Score</th>`;
-            students.forEach(student => {
-                const record = byStudent.get(student.trim().toLowerCase());
-                html += `<td>${record && !Number.isNaN(Number(record.percentage)) ? `${Number(record.percentage)}%` : "—"}</td>`;
+            const summaryRows = [
+                { label: "Initial Score", value: record => record ? scoreText(record.originalPercentage ?? record.percentage) : "—" },
+                { label: "Curve", value: record => {
+                    const amount = curveFor(record);
+                    return amount === null ? "—" : `${amount >= 0 ? "+" : ""}${amount.toFixed(1)}%`;
+                }},
+                { label: "Post-curve", value: record => record ? scoreText(record.curvedPercentage ?? record.percentage) : "—" }
+            ];
+            summaryRows.forEach(row => {
+                html += `<tr class="major-score-summary-row"><th>${row.label}</th>`;
+                students.forEach(student => {
+                    const record = byStudent.get(student.trim().toLowerCase());
+                    const pendingClass = record && !isOfficialRecord(record) ? ` class="pending-cache-score" title="Saved in cache; not yet in records.js"` : "";
+                    html += `<td${pendingClass}>${row.value(record)}</td>`;
+                });
+                html += `</tr>`;
             });
-            html += `</tr></tbody></table></div>`;
+            html += `</tbody></table></div>`;
             return html;
         }
         function attachAssignmentMajorControls(root) {
@@ -4173,6 +4270,9 @@ function findRecordForAssignment(
                 container.innerHTML = `<div class="no-data">No grading records are currently available.</div>`;
                 return;
             }
+            const isOfficialRecord = record => actualRecords.some(official =>
+                getRecordBaseIdentity(official) === getRecordBaseIdentity(record)
+            );
             let html = "";
             dates.forEach(date => {
                 const exercises = getAssignmentTypesForDate(date);
@@ -4181,7 +4281,7 @@ function findRecordForAssignment(
                 students.forEach(student => html += `<th>${escapeHTML(student)}</th>`);
                 html += `</tr></thead><tbody>`;
                 exercises.forEach(exercise => {
-                    const isMajor = actualRecords.some(record => record.date === date && normalizeExercise(record.exercise) === "Major Assessment" && getMajorAssessmentName(record) === exercise);
+                    const isMajor = cachedRecords.concat(actualRecords).some(record => record.date === date && normalizeExercise(record.exercise) === "Major Assessment" && getMajorAssessmentName(record) === exercise);
                     const normalizedExercise = normalizeExercise(exercise);
                     const exerciseClass = isMajor ? "major-assessment-row" : normalizedExercise === "Vocab" ? "vocab-row" : normalizedExercise === "MCQs" ? "mcqs-row" : normalizedExercise === "Sight Singing" ? "sight-singing-row" : normalizedExercise === "Ear Training" ? "ear-training-row" : "";
                     const detailId = `assignment-major-detail-${Math.random().toString(36).slice(2,10)}`;
@@ -4190,8 +4290,11 @@ function findRecordForAssignment(
                     students.forEach(student => {
                         const record = findRecordForAssignment(student, date, exercise);
                         if (record) {
-                            const importedClass = importedRecord && getRecordIdentity(record) === getRecordIdentity(importedRecord) ? " imported-highlight" : "";
-                            html += `<td class="score-cell present${importedClass}" title="${escapeHTML(record.time || "")}">${escapeHTML(record.percentage)}</td>`;
+                            const pending = !isOfficialRecord(record);
+                            const importedClass = importedRecord && getRecordBaseIdentity(record) === getRecordBaseIdentity(importedRecord) ? " imported-highlight" : "";
+                            const pendingClass = pending ? " pending-cache-score" : "";
+                            const title = `${record.time || ""}${pending ? (record.time ? " · " : "") + "Saved in cache; not yet in records.js" : ""}`;
+                            html += `<td class="score-cell present${importedClass}${pendingClass}" title="${escapeHTML(title)}">${escapeHTML(record.percentage)}</td>`;
                         } else html += `<td class="score-cell missing">—</td>`;
                     });
                     html += `</tr>`;
